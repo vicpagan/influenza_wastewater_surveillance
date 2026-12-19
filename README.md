@@ -2,30 +2,76 @@
 
 Estimates the relative proportions of influenza strains in a wastewater sequencing sample.
 
-Reads are aligned to a few reference strains, projected onto a multiple sequence alignment (MSA) of known influenza genomes, and compared against every strain in the MSA. An expectation–maximization (EM) mixture model then estimates what proportion of the sample each strain makes up.
+Reads are aligned once against an index of every known influenza genome, projected onto the columns of a multiple sequence alignment (MSA) of those genomes, and then compared against every strain in the MSA. An expectation–maximization (EM) mixture model estimates what proportion of the sample each strain makes up. Reads that several strains explain equally well are shared between them rather than assigned to one.
+
+## Quick start
+
+### 1. Build
+
+```bash
+cd eliminate_strains && make && cd ..
+```
+
+### 2. Get the inputs
+
+**The reference panel is not in this repository.** The published results use about 100,000 influenza A genomes from GISAID, whose terms do not permit redistribution, and the imputed panel is roughly 1.5 GB. You supply your own panel and derive the other two inputs from it.
+
+| Input | What it is | How to get it |
+|---|---|---|
+| `-i` MSA | One imputed, gap-free FASTA, all eight segments concatenated, **one line per sequence** | Yours. Align each segment, concatenate in a fixed segment order, impute |
+| `-p` positions | Per strain, the MSA column of each base of its non-imputed sequence | `scripts/extract_non_imputed_site_positions.py --ref-dir <per-segment MSA dir> --out positions.txt` |
+| `-g` reference sequences | One `<STRAIN>.fasta` per strain, non-imputed, one line per sequence | `scripts/build_reference_sequences.py reference_sequences/ msa.fasta positions.txt [groups.txt]` |
+| `-b` Bowtie2 indexes | An **empty directory**. The index is built on the first run | `mkdir bowtie2_indexes` |
+
+To try the tool without a full panel, any set of aligned genomes works. A few dozen sequences run in seconds and exercise the whole pipeline.
+
+### 3. Run
+
+```bash
+mkdir -p output working          # both must exist before the run
+
+./eliminate_strains/eliminate_strains \
+  -A anchor-real \
+  -i msa.fasta \
+  -p positions.txt \
+  -g reference_sequences \
+  -b bowtie2_indexes \
+  -P -1 reads_R1.fastq -2 reads_R2.fastq \
+  -o output -w working \
+  -m 250000 -t 8
+```
+
+Estimated proportions are written to `output/proportions.csv`, highest first.
+
+Notes for a first run:
+
+- **Pass `-A anchor-real`.** It is the mode used for all published results. The `-A` flag still defaults to `references`, an older mode that needs `-r`.
+- **`-o` and `-w` must already exist.** The program does not create them and will fail partway through if they are missing.
+- **Reads must be uncompressed.** Gzipped FASTQ is rejected, so run `zcat reads_R1.fastq.gz > reads_R1.fastq` first.
+- **The first run builds the index** `all_real_strains.*` in the `-b` directory, which takes a while on a full panel. Let one run finish before starting any in parallel.
+- **`-m` is a hard ceiling** on aligned reads. The run stops with an error rather than exceeding it, so raise it for deep samples.
 
 ## How it works
 
-`eliminate_strains` runs these steps in order:
+`eliminate_strains` runs these steps in order. The steps below describe `-A anchor-real`, the mode used for all published results; the other modes differ only in step 3 (see [Alignment modes](#alignment-modes)).
 
 1. **Read the MSA.** Loads every strain's aligned sequence and name.
-2. **Place the reads on the MSA.** How this is done depends on the alignment mode (`-A`, see [Alignment modes](#alignment-modes)). The steps below describe the default mode, `references`.
-3. **Locate the reference strains.** For each reference strain, reads `<reference-sequences-dir>/<STRAIN>.fasta`, finds that strain in the MSA, and loads its base-to-column map from the positions file (`-p`).
-4. **Align reads with Bowtie2.** For each reference strain, builds a Bowtie2 index in `<bowtie2-indexes-dir>/<STRAIN>` if one doesn't exist yet, then aligns the reads with `bowtie2 --all`, writing `<working-dir>/<STRAIN>.sam`. Only the first (best) alignment of each read is used.
-5. **Read the SAM files and drop unaligned reads.** A read (or read pair) is dropped only if it failed to align to every reference strain. For paired reads, a pair counts as aligned if either mate is mapped; when only one mate maps, that mate's bases are still used.
-6. **Build the mismatch matrix.** For each read, its best alignment (fewest mismatches to its reference) is projected onto MSA columns, and its mismatches against every strain in the MSA are counted.
-7. **Group indistinguishable strains.** Strains whose mismatch counts are identical across every read cannot be told apart by this sample, so they are merged into a single `Group N`.
-8. **Estimate proportions with EM.** Each read's likelihood under strain *j* is
+2. **Load the column maps.** For every strain, reads its non-imputed sequence from `<reference-sequences-dir>/<STRAIN>.fasta` and its base-to-column map from the positions file (`-p`).
+3. **Align reads with Bowtie2, once.** Builds a single index of the non-imputed sequence of every strain (`<bowtie2-indexes-dir>/all_real_strains.*`) if it does not exist yet, then aligns the reads against it and keeps each read's best hit. The hit says only *where* the read sits, not which strain produced it.
+4. **Drop unaligned reads.** A read (or read pair) is dropped only if it failed to align at all. For paired reads, a pair counts as aligned if either mate is mapped; when only one mate maps, that mate's bases are still used.
+5. **Build the mismatch matrix.** Each read is projected from its hit's coordinates onto MSA columns through that genome's column map, and its mismatches against every strain in the MSA are counted over the columns it covers.
+6. **Group indistinguishable strains.** Strains whose mismatch counts are identical across every read cannot be told apart by this sample, so they are merged into a single `Group N`.
+7. **Estimate proportions with EM.** Each read's likelihood under strain *j* is
 
    L<sub>ij</sub> = ε<sup>m<sub>ij</sub></sup> · (1 − ε)<sup>b<sub>i</sub> − m<sub>ij</sub></sup>
 
    where m<sub>ij</sub> is the read's mismatch count against strain *j*, b<sub>i</sub> is its number of aligned bases, and ε is the error rate (`-e`). EM, accelerated with SQUAREM and parallelized with OpenMP, finds the strain proportions that maximize the total likelihood. It runs from two starting points, one informed by the data and one random, and prints how far apart the two answers are as a convergence check.
-9. **Optional likelihood-ratio test** (`-l`). For the top `-z` strains, refits the model without each strain and reports a log-likelihood ratio measuring how much that strain is needed.
+8. **Optional likelihood-ratio test** (`-l`). For the top `-z` strains, refits the model without each strain and reports a log-likelihood ratio measuring how much that strain is needed.
 
 ## Requirements
 
 - **C compiler with OpenMP**, such as GCC.
-- **zlib** (`-lz`). All input files may be gzip-compressed.
+- **zlib** (`-lz`). The MSA, positions file and reference sequences may be gzip-compressed. **Read files may not** — decompress FASTQ before running.
 - **Bowtie2**. `bowtie2` and `bowtie2-build` must be on your `PATH`.
 - **minimap2**, only for the alignment mode `minimap2`. `minimap2` must be on your `PATH`.
 
@@ -53,11 +99,11 @@ make clean
 
 ```bash
 ./eliminate_strains \
+  -A anchor-real \
   -i msa.fasta \
   -p strain_positions.txt \
   -g reference_sequences \
   -b bowtie2_indexes \
-  -r STRAIN_1 STRAIN_2 STRAIN_3 \
   -G redundant_groups.txt \
   -P \
   -1 forward_reads.fastq \
@@ -68,7 +114,7 @@ make clean
   -t 32
 ```
 
-`-r` takes any number of strain names as **separate arguments**, up to the next argument that starts with `-`. Quoting them into one argument (`-r "A B C"`) makes the program look for a single strain named `A B C`.
+In the older `references` mode, `-r` takes any number of strain names as **separate arguments**, up to the next argument that starts with `-`. Quoting them into one argument (`-r "A B C"`) makes the program look for a single strain named `A B C`. `-r` is not used by `anchor-real`.
 
 ### Options
 
@@ -91,8 +137,8 @@ make clean
 | `-2` | `--reverse-end-filepath` | file | | Reverse reads (paired-end) |
 | `-0` | `--single-end-filepath` | file | | Reads (single-end) |
 | `-a` | `--fasta` | | FASTQ | Reads are FASTA |
-| `-o` | `--output-directory` | dir | `.` | Where output files are written |
-| `-w` | `--working-directory` | dir | `.` | Where SAM files are written |
+| `-o` | `--output-directory` | dir | `.` | Where output files are written. Must already exist |
+| `-w` | `--working-directory` | dir | `.` | Where SAM files are written. Must already exist |
 | `-m` | `--max-num-reads` | int | 100000 | Stop with an error if more aligned reads than this remain (see below) |
 | `-e` | `--EM-error` | decimal | 0.005 | Error rate ε used in the EM likelihood, between 0.001 and 1 |
 | `-t` | `--cores` | int | 1 | Number of threads |
@@ -104,14 +150,14 @@ make clean
 
 ## Alignment modes
 
-`-A` chooses how the reads are placed on the MSA. Everything after that (mismatch matrix, grouping, EM) is the same in every mode.
+`-A` chooses how the reads are placed on the MSA. Everything after that (mismatch matrix, grouping, EM) is the same in every mode. `anchor-real` is the mode used for all published results; `references` and `minimap2` are earlier modes kept for comparison.
 
 | Mode | What aligns the reads | Reference strains |
 |---|---|---|
-| `references` (default) | Bowtie2, once per reference strain | `-r`, required |
+| `anchor-real` (**use this**) | Bowtie2, once, against one index of the non-imputed sequence of every strain in `-g` | none |
+| `references` (flag default) | Bowtie2, once per reference strain | `-r`, required |
 | `minimap2` | minimap2 against all strains first, then Bowtie2 once per reference strain | `-r` optional; more are added from the reads |
 | `anchor-imputed` | Bowtie2, once, against one index of every MSA row with its gaps removed | none |
-| `anchor-real` | Bowtie2, once, against one index of the non-imputed sequence of every strain in `-g` | none |
 
 - **`references`.** A read is used if it aligns to at least one reference strain. If it aligns to several, the reference it has the fewest mismatches to (per aligned base) places it.
 - **`minimap2`.** See [Influenza reads and reference strains](#influenza-reads-and-reference-strains).
@@ -183,7 +229,7 @@ Peak usage is roughly **12 bytes × reads × strains**. Grouping unidentifiable 
 
 - **`-m` is a hard limit.** If more aligned reads remain than `-m` allows, the program stops with `Error: Too many aligned reads!`.
 - **Single-line FASTA only.** The MSA and the reference sequence files must have each sequence on one line. Wrapped sequences are read incorrectly.
-- **Reads must have distinct names.** The lines of a read are recognised in a SAM file by its name; only the first line of each read (or of each mate) is used, so further alignments reported by `bowtie2 --all` are ignored.
+- **Reads must have distinct names.** The lines of a read are recognized in a SAM file by its name; only the first line of each read (or of each mate) is used, so further alignments reported by `bowtie2 --all` are ignored.
 - **Reads at the edge of a missing stretch** (modes `references`, `minimap2`, `anchor-real`). A non-imputed sequence simply skips what the strain is missing, so a read that starts inside a missing stretch can align across the join, and its first bases are then counted on the wrong MSA columns. `anchor-imputed` does not have this problem.
 - **`anchor-imputed` can place a read by imputed bases.** If the imputation is wrong there, the read is still placed there.
 - **Strain names can't start with `-`.** Such a name would be read as the next option.

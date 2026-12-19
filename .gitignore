@@ -58,18 +58,8 @@ dkms.conf
 # covid-19 files for reference
 covid_eliminate_strains/
 
-# testing strains
-reference_sequences/
-test_reference_sequences/
-simulation/
-test_simulation/
-eliminate_strains/*.sam*
-eliminate_strains/test.txt
-working/
-*.bt2
-*.fasta
-*.fastq
-*test.txt
+# figures for paper/poster
+paper_figures/
 
 # scripts from moana server
 scripts/
@@ -82,8 +72,5 @@ esviritu_scripts/
 # notes
 NOTES.md
 
-# metadata
-isolates_subtypes_clade_msa.tsv
-
-# PREMISE method
-premise/
+# macos stuff
+.DS_Store
