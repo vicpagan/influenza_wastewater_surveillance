@@ -6,11 +6,10 @@
 /**
  * @brief 
  * 
- * @param num_references 
- * @param msa_reference_filepaths 
- * @param bowtie2_reference_filepaths 
+ * @param non_imputed_positions_filepath 
+ * @param sam_results_str 
  * @return ReferencesData 
  */
-ReferencesData align_references(char *reference_sequences_dir, char **reference_strain_names, char *non_imputed_positions_filepath, MSA *msa_str, RedundantGroups *redundant_groups, int num_references);
+ReferencesData align_references(char *non_imputed_positions_filepath, SAMResults sam_results_str);
 
 #endif // ALIGN_REFERENCE_H

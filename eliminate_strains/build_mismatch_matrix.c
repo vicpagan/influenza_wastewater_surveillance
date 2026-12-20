@@ -6,67 +6,20 @@
 #include <limits.h>
 #include <assert.h>
 #include <pthread.h>
-#include <float.h>
 
 #include "build_mismatch_matrix.h"
 #include "sam.h"
 #include "msa.h"
-#include "anchor_alignment.h"
-
-/**
- * @brief MSA positions of the sequence a SAM line is aligned to: element i is the MSA column
- * of base i of that sequence. It is the reference strain of the SAM file, or, in the anchor
- * modes, the target named in the line itself.
- *
- * @param target_name RNAME of the SAM line
- * @param buffer room for one MSA row of positions (used in the anchor modes)
- * @param length output: number of positions
- */
-static const int *positions_of_sam_line(ReferencesData *references_data_str, int ref_idx, const char *target_name, int *buffer, int *length)
-{
-	if (references_data_str->anchor_targets == NULL)
-	{
-		*length = references_data_str->reference_sequence_lengths[ref_idx];
-		return references_data_str->references_to_msa_positions[ref_idx];
-	}
-
-	const int *positions = anchor_target_positions(references_data_str->anchor_targets, target_name, buffer, length);
-	if (positions == NULL)
-	{
-		*length = 0;
-		return buffer;
-	}
-	return positions;
-}
-
-/**
- * @brief Length of the soft clip at the start of an alignment (0 if there is none).
- *
- * In Bowtie2 local mode the ends of a read that do not match are clipped ('S'). Those bases
- * are still part of the read, so they are scored too: each clipped end is laid on the
- * reference without gaps, as a continuation of the aligned part. POS in the SAM line is the
- * reference position of the first aligned base, so the read starts this many bases before it.
- */
-static int leading_soft_clip(const int *cigar_vals, const char *cigar_chars, int num_cigar_chars)
-{
-	int j = 0;
-	while (j < num_cigar_chars && cigar_chars[j] == 'H')
-	{
-		j++;
-	}
-	return (j < num_cigar_chars && cigar_chars[j] == 'S') ? cigar_vals[j] : 0;
-}
 
 void *build_mismatch_matrix_paired(void *ptr)
 {
-	int j, k, ref_idx, sam_line_idx, msa_seq_idx;
+	int j, k, sam_line_idx, msa_seq_idx;
 
 	BuildMismatchMatrixThread *bmm_thread_str = (BuildMismatchMatrixThread *)ptr;
 	int sam_partition_start = bmm_thread_str->sam_partition_start;
 	int sam_partition_end = bmm_thread_str->sam_partition_end;
 
 	ReferencesData *references_data_str = bmm_thread_str->references_data_str;
-	int num_references = references_data_str->num_references;
 
 	SAMResults sam_results_str = references_data_str->sam_results_str;
 	int max_sam_line_length = sam_results_str.max_sam_line_length;
@@ -101,281 +54,245 @@ void *build_mismatch_matrix_paired(void *ptr)
 	int *merged_msa_positions = (int *)malloc(2 * MAX_READ_LENGTH * sizeof(int));
 	char *merged_bases = (char *)malloc(2 * MAX_READ_LENGTH * sizeof(char));
 
-	int *current_mismatch_matrix_row = (int *)malloc(num_msa_sequences * sizeof(int));
-	int *best_mismatch_matrix_row = (int *)malloc(num_msa_sequences * sizeof(int));
-	int *positions_buffer = (int *)malloc((msa_sequence_length > 0 ? msa_sequence_length : 1) * sizeof(int));
-
 	for (sam_line_idx = sam_partition_start; sam_line_idx < sam_partition_end; sam_line_idx = sam_line_idx + 2)
 	{
 		int row_idx = bmm_thread_str->read_strain_offset + ((sam_line_idx - sam_partition_start) / 2);
-		double best_reference_mismatch_ratio = DBL_MAX;
-		int best_alignment_size = -1;
 
-		for (ref_idx = 0; ref_idx < num_references; ref_idx++)
+		strcpy(first_copy, sam_results_str.sam_results[sam_line_idx]);
+		strcpy(second_copy, sam_results_str.sam_results[sam_line_idx + 1]);
+
+		char *first_local_save = NULL;
+		char *first_token = strtok_r(first_copy, "\t", &first_local_save);
+		j = 0;
+		while (first_token != NULL && j < 11)
 		{
-			strcpy(first_copy, sam_results_str.sam_results[ref_idx][sam_line_idx]);
-			strcpy(second_copy, sam_results_str.sam_results[ref_idx][sam_line_idx + 1]);
+			first_sam_fields[j] = first_token;
+			j++;
+			first_token = strtok_r(NULL, "\t", &first_local_save);
+		}
 
-			char *first_local_save = NULL;
-			char *first_token = strtok_r(first_copy, "\t", &first_local_save);
-			j = 0;
-			while (first_token != NULL && j < 11)
-			{
-				first_sam_fields[j] = first_token;
-				j++;
-				first_token = strtok_r(NULL, "\t", &first_local_save);
-			}
+		char *second_local_save = NULL;
+		char *second_token = strtok_r(second_copy, "\t", &second_local_save);
+		j = 0;
+		while (second_token != NULL && j < 11)
+		{
+			second_sam_fields[j] = second_token;
+			j++;
+			second_token = strtok_r(NULL, "\t", &second_local_save);
+		}
 
-			char *second_local_save = NULL;
-			char *second_token = strtok_r(second_copy, "\t", &second_local_save);
-			j = 0;
-			while (second_token != NULL && j < 11)
-			{
-				second_sam_fields[j] = second_token;
-				j++;
-				second_token = strtok_r(NULL, "\t", &second_local_save);
-			}
+		strcpy(readname, first_sam_fields[0]);
 
-			if (ref_idx == 0)
-			{
-				strcpy(readname, first_sam_fields[0]);
-			}
+		// stays -1 if neither mate is aligned
+		int alignment_size = -1;
 
+		int first_status = parse_sam_flags(atoi(first_sam_fields[1]));
+		int second_status = parse_sam_flags(atoi(second_sam_fields[1]));
+
+		if (first_status != -1 || second_status != -1)
+		{
 			int current_alignment_size = 0;
+			int *current_mismatch_matrix_row = mismatch_data_str->mismatch_matrix[row_idx];
 
-			int first_status = parse_sam_flags(atoi(first_sam_fields[1]));
-			int second_status = parse_sam_flags(atoi(second_sam_fields[1]));
-
-			if (first_status != -1 || second_status != -1)
+			int first_index = 0;
+			if (first_status != -1)
 			{
-				int first_index = 0;
-				if (first_status != -1)
+				int first_sequence_start_pos = atoi(first_sam_fields[3]) - 1;
+
+				strcpy(first_sam_line_cigar, first_sam_fields[5]);
+
+				int first_num_cigar_chars = 0;
+				int cigar_counter = 0;
+				int index = 0;
+				for (j = 0; first_sam_line_cigar[j] != '\0'; j++)
 				{
-					int first_sequence_start_pos = atoi(first_sam_fields[3]) - 1;
-
-					strcpy(first_sam_line_cigar, first_sam_fields[5]);
-
-					int first_num_cigar_chars = 0;
-					int cigar_counter = 0;
-					int index = 0;
-					for (j = 0; first_sam_line_cigar[j] != '\0'; j++)
+					if (isdigit(first_sam_line_cigar[j]))
 					{
-						if (isdigit(first_sam_line_cigar[j]))
-						{
-							int digit = first_sam_line_cigar[j] - '0';
-							cigar_counter = cigar_counter * 10 + digit;
-						}
-						else
-						{
-							first_cigar_vals[index] = cigar_counter;
-							first_cigar_chars[index] = first_sam_line_cigar[j];
-							first_num_cigar_chars++;
-
-							index++;
-							cigar_counter = 0;
-						}
-					}
-					strcpy(first_sequence, first_sam_fields[9]);
-					first_sequence_start_pos -= leading_soft_clip(first_cigar_vals, first_cigar_chars, first_num_cigar_chars);
-
-					int first_num_positions = 0;
-					const int *first_positions = positions_of_sam_line(references_data_str, ref_idx, first_sam_fields[2], positions_buffer, &first_num_positions);
-
-					int first_sequence_offset = 0;
-					int first_reference_offset = 0;
-					for (j = 0; j < first_num_cigar_chars; j++)
-					{
-						for (k = 0; k < first_cigar_vals[j]; k++)
-						{
-							if (first_cigar_chars[j] == 'M' || first_cigar_chars[j] == 'S')
-							{
-								int first_reference_pos = first_sequence_start_pos + first_reference_offset;
-								int first_pos_in_msa = (first_reference_pos >= 0 && first_reference_pos < first_num_positions) ? first_positions[first_reference_pos] : -1;
-
-								if (first_pos_in_msa != -1)
-								{
-									first_msa_positions[first_index] = first_pos_in_msa;
-									first_bases[first_index] = toupper(first_sequence[first_sequence_offset]);
-									first_index++;
-								}
-								first_sequence_offset++;
-								first_reference_offset++;
-								if (first_cigar_chars[j] == 'M' || (first_reference_pos >= 0 && first_reference_pos < first_num_positions))
-								{
-									current_alignment_size++;
-								}
-							}
-							else if (first_cigar_chars[j] == 'I')
-							{
-								first_sequence_offset++;
-							}
-							else if (first_cigar_chars[j] == 'D')
-							{
-								first_reference_offset++;
-							}
-						}
-					}
-				}
-
-				int second_index = 0;
-				if (second_status != -1)
-				{
-					int second_sequence_start_pos = atoi(second_sam_fields[3]) - 1;
-
-					strcpy(second_sam_line_cigar, second_sam_fields[5]);
-
-					int second_num_cigar_chars = 0;
-					int cigar_counter = 0;
-					int index = 0;
-					for (j = 0; second_sam_line_cigar[j] != '\0'; j++)
-					{
-						if (isdigit(second_sam_line_cigar[j]))
-						{
-							int digit = second_sam_line_cigar[j] - '0';
-							cigar_counter = cigar_counter * 10 + digit;
-						}
-						else
-						{
-							second_cigar_vals[index] = cigar_counter;
-							second_cigar_chars[index] = second_sam_line_cigar[j];
-							second_num_cigar_chars++;
-
-							index++;
-							cigar_counter = 0;
-						}
-					}
-					strcpy(second_sequence, second_sam_fields[9]);
-					second_sequence_start_pos -= leading_soft_clip(second_cigar_vals, second_cigar_chars, second_num_cigar_chars);
-
-					// the first mate's positions have been used by now, so the buffer is free again
-					int second_num_positions = 0;
-					const int *second_positions = positions_of_sam_line(references_data_str, ref_idx, second_sam_fields[2], positions_buffer, &second_num_positions);
-
-					int second_sequence_offset = 0;
-					int second_reference_offset = 0;
-					for (j = 0; j < second_num_cigar_chars; j++)
-					{
-						for (k = 0; k < second_cigar_vals[j]; k++)
-						{
-							if (second_cigar_chars[j] == 'M' || second_cigar_chars[j] == 'S')
-							{
-								int second_reference_pos = second_sequence_start_pos + second_reference_offset;
-								int second_pos_in_msa = (second_reference_pos >= 0 && second_reference_pos < second_num_positions) ? second_positions[second_reference_pos] : -1;
-
-								if (second_pos_in_msa != -1)
-								{
-									second_msa_positions[second_index] = second_pos_in_msa;
-									second_bases[second_index] = toupper(second_sequence[second_sequence_offset]);
-									second_index++;
-								}
-								second_sequence_offset++;
-								second_reference_offset++;
-								if (second_cigar_chars[j] == 'M' || (second_reference_pos >= 0 && second_reference_pos < second_num_positions))
-								{
-									current_alignment_size++;
-								}
-							}
-							else if (second_cigar_chars[j] == 'I')
-							{
-								second_sequence_offset++;
-							}
-							else if (second_cigar_chars[j] == 'D')
-							{
-								second_reference_offset++;
-							}
-						}
-					}
-				}
-
-				int merged_index = 0;
-				j = 0;
-				k = 0;
-				while (j < first_index && k < second_index)
-				{
-					if (first_msa_positions[j] < second_msa_positions[k])
-					{
-						merged_msa_positions[merged_index] = first_msa_positions[j];
-						merged_bases[merged_index] = first_bases[j];
-						merged_index++;
-						j++;
-					}
-					else if (first_msa_positions[j] > second_msa_positions[k])
-					{
-						merged_msa_positions[merged_index] = second_msa_positions[k];
-						merged_bases[merged_index] = second_bases[k];
-						merged_index++;
-						k++;
+						int digit = first_sam_line_cigar[j] - '0';
+						cigar_counter = cigar_counter * 10 + digit;
 					}
 					else
 					{
-						current_alignment_size--;
-						if (first_bases[j] == second_bases[k])
-						{
-							merged_msa_positions[merged_index] = first_msa_positions[j];
-							merged_bases[merged_index] = first_bases[j];
-							merged_index++;
-						}
-						j++;
-						k++;
+						first_cigar_vals[index] = cigar_counter;
+						first_cigar_chars[index] = first_sam_line_cigar[j];
+						first_num_cigar_chars++;
+
+						index++;
+						cigar_counter = 0;
 					}
 				}
-				while (j < first_index)
+				strcpy(first_sequence, first_sam_fields[9]);
+
+				// reference strain that this mate aligned to
+				int first_ref_idx = references_data_str->sam_line_reference_indexes[sam_line_idx];
+
+				int first_sequence_offset = 0;
+				int first_reference_offset = 0;
+				for (j = 0; j < first_num_cigar_chars; j++)
+				{
+					for (k = 0; k < first_cigar_vals[j]; k++)
+					{
+						if (first_cigar_chars[j] == 'M')
+						{
+							int first_pos_in_msa = references_data_str->references_to_msa_positions[first_ref_idx][first_sequence_start_pos + first_reference_offset];
+
+							if (first_pos_in_msa != -1)
+							{
+								first_msa_positions[first_index] = first_pos_in_msa;
+								first_bases[first_index] = toupper(first_sequence[first_sequence_offset]);
+								first_index++;
+							}
+							first_sequence_offset++;
+							first_reference_offset++;
+							current_alignment_size++;
+						}
+						else if (first_cigar_chars[j] == 'I' || first_cigar_chars[j] == 'S')
+						{
+							first_sequence_offset++;
+						}
+						else if (first_cigar_chars[j] == 'D')
+						{
+							first_reference_offset++;
+						}
+					}
+				}
+			}
+
+			int second_index = 0;
+			if (second_status != -1)
+			{
+				int second_sequence_start_pos = atoi(second_sam_fields[3]) - 1;
+
+				strcpy(second_sam_line_cigar, second_sam_fields[5]);
+
+				int second_num_cigar_chars = 0;
+				int cigar_counter = 0;
+				int index = 0;
+				for (j = 0; second_sam_line_cigar[j] != '\0'; j++)
+				{
+					if (isdigit(second_sam_line_cigar[j]))
+					{
+						int digit = second_sam_line_cigar[j] - '0';
+						cigar_counter = cigar_counter * 10 + digit;
+					}
+					else
+					{
+						second_cigar_vals[index] = cigar_counter;
+						second_cigar_chars[index] = second_sam_line_cigar[j];
+						second_num_cigar_chars++;
+
+						index++;
+						cigar_counter = 0;
+					}
+				}
+				strcpy(second_sequence, second_sam_fields[9]);
+
+				// reference strain that this mate aligned to
+				int second_ref_idx = references_data_str->sam_line_reference_indexes[sam_line_idx + 1];
+
+				int second_sequence_offset = 0;
+				int second_reference_offset = 0;
+				for (j = 0; j < second_num_cigar_chars; j++)
+				{
+					for (k = 0; k < second_cigar_vals[j]; k++)
+					{
+						if (second_cigar_chars[j] == 'M')
+						{
+							int second_pos_in_msa = references_data_str->references_to_msa_positions[second_ref_idx][second_sequence_start_pos + second_reference_offset];
+
+							if (second_pos_in_msa != -1)
+							{
+								second_msa_positions[second_index] = second_pos_in_msa;
+								second_bases[second_index] = toupper(second_sequence[second_sequence_offset]);
+								second_index++;
+							}
+							second_sequence_offset++;
+							second_reference_offset++;
+							current_alignment_size++;
+						}
+						else if (second_cigar_chars[j] == 'I' || second_cigar_chars[j] == 'S')
+						{
+							second_sequence_offset++;
+						}
+						else if (second_cigar_chars[j] == 'D')
+						{
+							second_reference_offset++;
+						}
+					}
+				}
+			}
+
+			int merged_index = 0;
+			j = 0;
+			k = 0;
+			while (j < first_index && k < second_index)
+			{
+				if (first_msa_positions[j] < second_msa_positions[k])
 				{
 					merged_msa_positions[merged_index] = first_msa_positions[j];
 					merged_bases[merged_index] = first_bases[j];
 					merged_index++;
 					j++;
 				}
-				while (k < second_index)
+				else if (first_msa_positions[j] > second_msa_positions[k])
 				{
 					merged_msa_positions[merged_index] = second_msa_positions[k];
 					merged_bases[merged_index] = second_bases[k];
 					merged_index++;
 					k++;
 				}
-
-				int nm;
-				for (msa_seq_idx = 0; msa_seq_idx < num_msa_sequences; msa_seq_idx++)
+				else
 				{
-					nm = 0;
-					for (j = 0; j < merged_index; j++)
+					current_alignment_size--;
+					if (first_bases[j] == second_bases[k])
 					{
-						if (merged_msa_positions[j] < msa_sequence_length)
-						{
-							char msa_seq_base = msa_sequences[msa_seq_idx][merged_msa_positions[j]];
-							char merged_base = merged_bases[j];
-							if ((merged_base == 'A' || merged_base == 'C' || merged_base == 'G' || merged_base == 'T') && msa_seq_base != merged_base && msa_seq_base != '-' && msa_seq_base != '\0')
-							{
-								nm++;
-							}
-						}                                                                                                                                                   
+						merged_msa_positions[merged_index] = first_msa_positions[j];
+						merged_bases[merged_index] = first_bases[j];
+						merged_index++;
 					}
-					current_mismatch_matrix_row[msa_seq_idx] = nm;
-				}
-
-				int current_reference_mismatch = current_mismatch_matrix_row[references_data_str->reference_sequence_msa_indexes[ref_idx]];
-				double current_reference_mismatch_ratio = (double)current_reference_mismatch / (double)current_alignment_size;
-				if (current_reference_mismatch_ratio < best_reference_mismatch_ratio)
-				{
-					best_alignment_size = current_alignment_size;
-					best_reference_mismatch_ratio = current_reference_mismatch_ratio;
-					for (msa_seq_idx = 0; msa_seq_idx < num_msa_sequences; msa_seq_idx++)
-					{
-						best_mismatch_matrix_row[msa_seq_idx] = current_mismatch_matrix_row[msa_seq_idx];
-					}
+					j++;
+					k++;
 				}
 			}
+			while (j < first_index)
+			{
+				merged_msa_positions[merged_index] = first_msa_positions[j];
+				merged_bases[merged_index] = first_bases[j];
+				merged_index++;
+				j++;
+			}
+			while (k < second_index)
+			{
+				merged_msa_positions[merged_index] = second_msa_positions[k];
+				merged_bases[merged_index] = second_bases[k];
+				merged_index++;
+				k++;
+			}
+
+			int nm;
+			for (msa_seq_idx = 0; msa_seq_idx < num_msa_sequences; msa_seq_idx++)
+			{
+				nm = 0;
+				for (j = 0; j < merged_index; j++)
+				{
+					if (merged_msa_positions[j] < msa_sequence_length)
+					{
+						char msa_seq_base = msa_sequences[msa_seq_idx][merged_msa_positions[j]];
+						char merged_base = merged_bases[j];
+						if ((merged_base == 'A' || merged_base == 'C' || merged_base == 'G' || merged_base == 'T') && msa_seq_base != merged_base && msa_seq_base != '-' && msa_seq_base != '\0')
+						{
+							nm++;
+						}
+					}                                                                                                                                                   
+				}
+				current_mismatch_matrix_row[msa_seq_idx] = nm;
+			}
+
+			alignment_size = current_alignment_size;
 		}
 
 		strcpy(mismatch_data_str->read_names[row_idx], readname);
-		mismatch_data_str->alignment_sizes[row_idx] = best_alignment_size;
-		if (best_alignment_size != -1) 
-		{
-			for (msa_seq_idx = 0; msa_seq_idx < num_msa_sequences; msa_seq_idx++)
-			{
-				mismatch_data_str->mismatch_matrix[row_idx][msa_seq_idx] = best_mismatch_matrix_row[msa_seq_idx];
-			}
-		}
+		mismatch_data_str->alignment_sizes[row_idx] = alignment_size;
 	}
 
 	free(readname);
@@ -395,23 +312,19 @@ void *build_mismatch_matrix_paired(void *ptr)
 	free(second_bases);
 	free(merged_msa_positions);
 	free(merged_bases);
-	free(current_mismatch_matrix_row);
-	free(best_mismatch_matrix_row);
-	free(positions_buffer);
 
 	return NULL;
 }
 
 void *build_mismatch_matrix_single(void *ptr)
 {
-	int j, k, ref_idx, sam_line_idx, msa_seq_idx;
+	int j, k, sam_line_idx, msa_seq_idx;
 
 	BuildMismatchMatrixThread *bmm_thread_str = (BuildMismatchMatrixThread *)ptr;
 	int sam_partition_start = bmm_thread_str->sam_partition_start;
 	int sam_partition_end = bmm_thread_str->sam_partition_end;
 
 	ReferencesData *references_data_str = bmm_thread_str->references_data_str;
-	int num_references = references_data_str->num_references;
 
 	SAMResults sam_results_str = references_data_str->sam_results_str;
 	int max_sam_line_length = sam_results_str.max_sam_line_length;
@@ -436,148 +349,119 @@ void *build_mismatch_matrix_single(void *ptr)
 	int *msa_positions = (int *)malloc(MAX_READ_LENGTH * sizeof(int));
 	char *bases = (char *)malloc(MAX_READ_LENGTH * sizeof(char));
 
-	int *current_mismatch_matrix_row = (int *)malloc(num_msa_sequences * sizeof(int));
-	int *best_mismatch_matrix_row = (int *)malloc(num_msa_sequences * sizeof(int));
-	int *positions_buffer = (int *)malloc((msa_sequence_length > 0 ? msa_sequence_length : 1) * sizeof(int));
-
 	for (sam_line_idx = sam_partition_start; sam_line_idx < sam_partition_end; sam_line_idx++)
 	{
 		int row_idx = bmm_thread_str->read_strain_offset + (sam_line_idx - sam_partition_start);
-		double best_reference_mismatch_ratio = DBL_MAX;
-		int best_alignment_size = -1;
 
-		for (ref_idx = 0; ref_idx < num_references; ref_idx++)
+		strcpy(copy, sam_results_str.sam_results[sam_line_idx]);
+
+		char *local_save = NULL;
+		char *token = strtok_r(copy, "\t", &local_save);
+
+		j = 0;
+		while (token != NULL && j < 11)
 		{
-			strcpy(copy, sam_results_str.sam_results[ref_idx][sam_line_idx]);
+			sam_fields[j] = token;
+			j++;
+			token = strtok_r(NULL, "\t", &local_save);
+		}
 
-			char *local_save = NULL;
-			char *token = strtok_r(copy, "\t", &local_save);
+		strcpy(readname, sam_fields[0]);
 
-			j = 0;
-			while (token != NULL && j < 11)
+		// stays -1 if the read is not aligned
+		int alignment_size = -1;
+
+		int status = parse_sam_flags(atoi(sam_fields[1]));
+		if (status != -1)
+		{
+			int *current_mismatch_matrix_row = mismatch_data_str->mismatch_matrix[row_idx];
+
+			int sequence_start_pos = atoi(sam_fields[3]) - 1;
+
+			strcpy(sam_line_cigar, sam_fields[5]);
+
+			int num_cigar_chars = 0;
+			int cigar_counter = 0;
+			int index = 0;
+			for (j = 0; sam_line_cigar[j] != '\0'; j++)
 			{
-				sam_fields[j] = token;
-				j++;
-				token = strtok_r(NULL, "\t", &local_save);
-			}
-
-			if (ref_idx == 0)
-			{
-				strcpy(readname, sam_fields[0]);
-			}
-
-			int status = parse_sam_flags(atoi(sam_fields[1]));
-			if (status != -1)
-			{
-				int sequence_start_pos = atoi(sam_fields[3]) - 1;
-
-				strcpy(sam_line_cigar, sam_fields[5]);
-
-				int num_cigar_chars = 0;
-				int cigar_counter = 0;
-				int index = 0;
-				for (j = 0; sam_line_cigar[j] != '\0'; j++)
+				if (isdigit(sam_line_cigar[j]))
 				{
-					if (isdigit(sam_line_cigar[j]))
-					{
-						int digit = sam_line_cigar[j] - '0';
-						cigar_counter = cigar_counter * 10 + digit;
-					}
-					else
-					{
-						cigar_vals[index] = cigar_counter;
-						cigar_chars[index] = sam_line_cigar[j];
-						num_cigar_chars++;
-
-						index++;
-						cigar_counter = 0;
-					}
+					int digit = sam_line_cigar[j] - '0';
+					cigar_counter = cigar_counter * 10 + digit;
 				}
-				strcpy(sequence, sam_fields[9]);
-				sequence_start_pos -= leading_soft_clip(cigar_vals, cigar_chars, num_cigar_chars);
-
-				int num_positions = 0;
-				const int *positions = positions_of_sam_line(references_data_str, ref_idx, sam_fields[2], positions_buffer, &num_positions);
-
-				int current_alignment_size = 0;
-				int msa_index = 0;
-				int sequence_offset = 0;
-				int reference_offset = 0;
-				for (j = 0; j < num_cigar_chars; j++)
+				else
 				{
-					for (k = 0; k < cigar_vals[j]; k++)
+					cigar_vals[index] = cigar_counter;
+					cigar_chars[index] = sam_line_cigar[j];
+					num_cigar_chars++;
+
+					index++;
+					cigar_counter = 0;
+				}
+			}
+			strcpy(sequence, sam_fields[9]);
+
+			// reference strain that the read aligned to
+			int ref_idx = references_data_str->sam_line_reference_indexes[sam_line_idx];
+
+			int current_alignment_size = 0;
+			int msa_index = 0;
+			int sequence_offset = 0;
+			int reference_offset = 0;
+			for (j = 0; j < num_cigar_chars; j++)
+			{
+				for (k = 0; k < cigar_vals[j]; k++)
+				{
+					if (cigar_chars[j] == 'M')
 					{
-						if (cigar_chars[j] == 'M' || cigar_chars[j] == 'S')
-						{
-							int reference_pos = sequence_start_pos + reference_offset;
-							int pos_in_msa = (reference_pos >= 0 && reference_pos < num_positions) ? positions[reference_pos] : -1;
+						int pos_in_msa = references_data_str->references_to_msa_positions[ref_idx][sequence_start_pos + reference_offset];
 							
-							if (pos_in_msa != -1)
-							{
-								msa_positions[msa_index] = pos_in_msa;
-								bases[msa_index] = toupper(sequence[sequence_offset]);
-								msa_index++;
-							}
-							sequence_offset++;
-							reference_offset++;
-							if (cigar_chars[j] == 'M' || (reference_pos >= 0 && reference_pos < num_positions))
-							{
-								current_alignment_size++;
-							}
-						}
-						else if (cigar_chars[j] == 'I')
+						if (pos_in_msa != -1)
 						{
-							sequence_offset++;
+							msa_positions[msa_index] = pos_in_msa;
+							bases[msa_index] = toupper(sequence[sequence_offset]);
+							msa_index++;
 						}
-						else if (cigar_chars[j] == 'D')
-						{
-							reference_offset++;
-						}
+						sequence_offset++;
+						reference_offset++;
+						current_alignment_size++;
 					}
-				}
-
-				int nm;
-				for (msa_seq_idx = 0; msa_seq_idx < num_msa_sequences; msa_seq_idx++)
-				{
-					nm = 0;
-					for (j = 0; j < msa_index; j++)
+					else if (cigar_chars[j] == 'I' || cigar_chars[j] == 'S')
 					{
-						if (msa_positions[j] < msa_sequence_length)
-						{
-							char msa_seq_base = msa_sequences[msa_seq_idx][msa_positions[j]];
-							char base = bases[j];
-							if ((base == 'A' || base == 'C' || base == 'G' || base == 'T') && msa_seq_base != base && msa_seq_base != '-' && msa_seq_base != '\0')
-							{
-								nm++;
-							}
-						}
+						sequence_offset++;
 					}
-					current_mismatch_matrix_row[msa_seq_idx] = nm;
-				}
-
-				int current_reference_mismatch = current_mismatch_matrix_row[references_data_str->reference_sequence_msa_indexes[ref_idx]];
-				double current_reference_mismatch_ratio = (double)current_reference_mismatch / (double)current_alignment_size;
-				if (current_reference_mismatch_ratio < best_reference_mismatch_ratio)
-				{
-					best_alignment_size = current_alignment_size;
-					best_reference_mismatch_ratio = current_reference_mismatch_ratio;
-					for (msa_seq_idx = 0; msa_seq_idx < num_msa_sequences; msa_seq_idx++)
+					else if (cigar_chars[j] == 'D')
 					{
-						best_mismatch_matrix_row[msa_seq_idx] = current_mismatch_matrix_row[msa_seq_idx];
+						reference_offset++;
 					}
 				}
 			}
+
+			int nm;
+			for (msa_seq_idx = 0; msa_seq_idx < num_msa_sequences; msa_seq_idx++)
+			{
+				nm = 0;
+				for (j = 0; j < msa_index; j++)
+				{
+					if (msa_positions[j] < msa_sequence_length)
+					{
+						char msa_seq_base = msa_sequences[msa_seq_idx][msa_positions[j]];
+						char base = bases[j];
+						if ((base == 'A' || base == 'C' || base == 'G' || base == 'T') && msa_seq_base != base && msa_seq_base != '-' && msa_seq_base != '\0')
+						{
+							nm++;
+						}
+					}
+				}
+				current_mismatch_matrix_row[msa_seq_idx] = nm;
+			}
+
+			alignment_size = current_alignment_size;
 		}
 
 		strcpy(mismatch_data_str->read_names[row_idx], readname);
-		mismatch_data_str->alignment_sizes[row_idx] = best_alignment_size;
-		if (best_alignment_size != -1)
-		{
-			for (msa_seq_idx = 0; msa_seq_idx < num_msa_sequences; msa_seq_idx++)
-			{
-				mismatch_data_str->mismatch_matrix[row_idx][msa_seq_idx] = best_mismatch_matrix_row[msa_seq_idx];
-			}
-		}
+		mismatch_data_str->alignment_sizes[row_idx] = alignment_size;
 	}
 
 	free(readname);
@@ -588,9 +472,6 @@ void *build_mismatch_matrix_single(void *ptr)
 	free(cigar_chars);
 	free(msa_positions);
 	free(bases);
-	free(current_mismatch_matrix_row);
-	free(best_mismatch_matrix_row);
-	free(positions_buffer);
 
 	return NULL;
 }
@@ -599,7 +480,6 @@ MismatchData build_mismatch_matrix(ReferencesData *references_data_str, MSA *msa
 {
 	int i, msa_seq_idx;
 
-	int num_references = references_data_str->num_references;
 	int num_sam_lines = references_data_str->sam_results_str.num_sam_lines;
 	int max_sam_line_length = references_data_str->sam_results_str.max_sam_line_length;
 
@@ -674,32 +554,6 @@ MismatchData build_mismatch_matrix(ReferencesData *references_data_str, MSA *msa
 
 	free(pthreads);
 	free(bmm_thread_strs);
-
-	// // remove reads that did not align to any reference
-	// // NOTE: This should already be taken care of by the code in sam.c -- leaving here just in case
-	// int write_idx = 0;
-	// for (int read_idx = 0; read_idx < num_reads; read_idx++)
-	// {
-	// 	if (mismatch_data.alignment_sizes[read_idx] != -1)
-	// 	{
-	// 		if (write_idx != read_idx)
-	// 		{
-	// 			mismatch_data.read_names[write_idx] = mismatch_data.read_names[read_idx];
-	// 			mismatch_data.alignment_sizes[write_idx] = mismatch_data.alignment_sizes[read_idx];
-	// 			mismatch_data.mismatch_matrix[write_idx] = mismatch_data.mismatch_matrix[read_idx];
-	// 		}
-	// 		write_idx++;
-	// 	}
-	// 	else
-	// 	{
-	// 		free(mismatch_data.read_names[read_idx]);
-	// 		free(mismatch_data.mismatch_matrix[read_idx]);
-	// 	}
-	// }
-	// mismatch_data.num_reads = write_idx;
-	// mismatch_data.read_names = (char **)realloc(mismatch_data.read_names, write_idx * sizeof(char *));
-	// mismatch_data.alignment_sizes = (int *)realloc(mismatch_data.alignment_sizes, write_idx * sizeof(int));
-	// mismatch_data.mismatch_matrix = (int **)realloc(mismatch_data.mismatch_matrix, write_idx * sizeof(int *));
 
 	return mismatch_data;
 }

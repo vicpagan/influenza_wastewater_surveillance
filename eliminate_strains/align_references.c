@@ -6,155 +6,144 @@
 #include <zlib.h>
 
 #include "align_references.h"
-#include "file_utils.h"
-#include "redundant_groups.h"
+#include "external/hashmap.h"
 
 /**
  * @brief 
  * 
- * @param num_references 
- * @param msa_reference_filepaths 
- * @param bowtie2_reference_filepaths 
+ * @param non_imputed_positions_filepath 
+ * @param sam_results_str 
  * @return ReferencesData 
  */
-ReferencesData align_references(char *reference_sequences_dir, char **reference_strain_names, char *non_imputed_positions_filepath, MSA *msa_str, RedundantGroups *redundant_groups, int num_references)
+ReferencesData align_references(char *non_imputed_positions_filepath, SAMResults sam_results_str)
 {
-	int i, ref_idx, msa_seq_idx, site_idx;
+	int i, ref_idx, sam_line_idx, site_idx;
 
 	char buffer[FASTA_MAXLINE * 10]; // 10 is the max number of digits of each 32-bit integer in base-10
 
 	ReferencesData references_data_str;
-	references_data_str.reference_names = (char **)malloc(num_references * sizeof(char *));
-	references_data_str.reference_sequence_msa_indexes = (int *)malloc(num_references * sizeof(int));
-	references_data_str.references_to_msa_positions = (int **)malloc(num_references * sizeof(int *));
-	references_data_str.reference_sequence_lengths = (int *)malloc(num_references * sizeof(int));
-	references_data_str.num_references = num_references;
+	references_data_str.sam_results_str = sam_results_str;
+	references_data_str.sam_line_reference_indexes = (int *)malloc(sam_results_str.num_sam_lines * sizeof(int));
+	references_data_str.reference_names = NULL;
+	references_data_str.num_references = 0;
 
-	char current_reference_filepath[1024];
-	
+	// the reference strains are the strains that the reads aligned to
+	// reference name -> its index
+	int *reference_indexes = (int *)malloc(sam_results_str.num_sam_lines * sizeof(int));
+	HASHMAP(char, int) hashmap;
+	hashmap_init(&hashmap, hashmap_hash_string, strcmp);
+
+	char *copy = (char *)malloc((sam_results_str.max_sam_line_length + 1) * sizeof(char));
+	char *sam_fields[11];
+
+	for (sam_line_idx = 0; sam_line_idx < sam_results_str.num_sam_lines; sam_line_idx++)
+	{
+		strcpy(copy, sam_results_str.sam_results[sam_line_idx]);
+
+		char *token = strtok(copy, "\t");
+
+		i = 0;
+		while (token != NULL && i < 11)
+		{
+			sam_fields[i] = token;
+			i++;
+			token = strtok(NULL, "\t");
+		}
+
+		char *current_reference_name = sam_fields[2];
+
+		if (strcmp(current_reference_name, "*") == 0)
+		{
+			references_data_str.sam_line_reference_indexes[sam_line_idx] = -1;
+		}
+		else
+		{
+			int *reference_index = hashmap_get(&hashmap, current_reference_name);
+			if (reference_index == NULL)
+			{
+				ref_idx = references_data_str.num_references;
+				references_data_str.reference_names = (char **)realloc(references_data_str.reference_names, (ref_idx + 1) * sizeof(char *));
+				references_data_str.reference_names[ref_idx] = strdup(current_reference_name);
+				references_data_str.num_references++;
+
+				reference_index = &reference_indexes[ref_idx];
+				*reference_index = ref_idx;
+				hashmap_put(&hashmap, references_data_str.reference_names[ref_idx], reference_index);
+			}
+			references_data_str.sam_line_reference_indexes[sam_line_idx] = *reference_index;
+		}
+	}
+	free(copy);
+
+	int num_references = references_data_str.num_references;
+	references_data_str.references_to_msa_positions = (int **)calloc(num_references, sizeof(int *));
+	references_data_str.reference_sequence_lengths = (int *)calloc(num_references, sizeof(int));
+
+	// read in the non-imputed positions of the reference strains
+	gzFile non_imputed_positions_file;
+	if ((non_imputed_positions_file = gzopen(non_imputed_positions_filepath, "r")) == (gzFile)NULL)
+	{
+		fprintf(stderr, "Error! Cannot open non-imputed positions file.\n");
+		exit(1);
+	}
+
+	int num_processed_strains = 0;
+	ref_idx = -1;
+	while (num_processed_strains < num_references && gzgets(non_imputed_positions_file, buffer, FASTA_MAXLINE * 10) != NULL)
+	{
+		buffer[strcspn(buffer, "\r\n")] = '\0';
+		if (buffer[0] == '>')
+		{
+			ref_idx = -1;
+			int *reference_index = hashmap_get(&hashmap, buffer + 1);
+			if (reference_index != NULL && references_data_str.references_to_msa_positions[*reference_index] == NULL)
+			{
+				ref_idx = *reference_index;
+			}
+		}
+		else
+		{
+			if (ref_idx != -1)
+			{
+				int num_positions = 1;
+				for (i = 0; buffer[i] != '\0'; i++)
+				{
+					if (buffer[i] == ',')
+					{
+						num_positions++;
+					}
+				}
+				references_data_str.references_to_msa_positions[ref_idx] = (int *)malloc(num_positions * sizeof(int));
+				memset(references_data_str.references_to_msa_positions[ref_idx], -1, num_positions * sizeof(int));
+
+				char *delim = strtok(buffer, ",");
+				site_idx = 0;
+				while (delim != NULL)
+				{
+					references_data_str.references_to_msa_positions[ref_idx][site_idx] = atoi(delim);
+					delim = strtok(NULL, ",");
+					site_idx++;
+				}
+				references_data_str.reference_sequence_lengths[ref_idx] = site_idx;
+
+				num_processed_strains++;
+				ref_idx = -1;
+			}
+		}
+	}
+	gzclose(non_imputed_positions_file);
+
 	for (ref_idx = 0; ref_idx < num_references; ref_idx++)
 	{
-		char *current_strain_name = reference_strain_names[ref_idx];
-		sprintf(current_reference_filepath, "%s/%s.fasta", reference_sequences_dir, current_strain_name);
-
-		gzFile reference_sequence_file;
-		if ((reference_sequence_file = gzopen(current_reference_filepath, "r")) == (gzFile)NULL)
-		{
-			fprintf(stderr, "Error! Cannot open file for reference sequence '%s'.\n", current_strain_name);
-			exit(1);
-		}
-
-		references_data_str.reference_names[ref_idx] = (char *)calloc(FASTA_MAXLINE, sizeof(char));
-		while (gzgets(reference_sequence_file, buffer, FASTA_MAXLINE) != NULL)
-		{
-			buffer[strcspn(buffer, "\r\n")] = '\0';
-			if (buffer[0] == '>')
-			{
-				for (i = 1; buffer[i] != '\0'; i++)
-				{
-					references_data_str.reference_names[ref_idx][i - 1] = buffer[i];
-				}
-				references_data_str.reference_names[ref_idx][i - 1] = '\0';
-				references_data_str.reference_names[ref_idx] = realloc(references_data_str.reference_names[ref_idx], i);
-			}
-			else
-			{
-				references_data_str.reference_sequence_lengths[ref_idx] = strlen(buffer);
-			}
-		}
-		gzclose(reference_sequence_file);
-
-		references_data_str.reference_sequence_msa_indexes[ref_idx] = -1;
-		msa_seq_idx = 0;
-
-		while (msa_seq_idx < msa_str->num_sequences && references_data_str.reference_sequence_msa_indexes[ref_idx] == -1)
-		{
-			if (strcmp(references_data_str.reference_names[ref_idx], msa_str->sequence_names[msa_seq_idx]) == 0)
-			{
-				references_data_str.reference_sequence_msa_indexes[ref_idx] = msa_seq_idx;
-			}
-			msa_seq_idx++;
-		}
-
-		// a member of a group of redundant strains has no MSA row of its own: its row is its group's row
-		// (its positions entry below is still its own)
-		const char *group_name = NULL;
-		if (references_data_str.reference_sequence_msa_indexes[ref_idx] == -1)
-		{
-			group_name = find_group_of_strain(redundant_groups, references_data_str.reference_names[ref_idx]);
-		}
-		if (group_name != NULL)
-		{
-			for (msa_seq_idx = 0; msa_seq_idx < msa_str->num_sequences; msa_seq_idx++)
-			{
-				if (strcmp(group_name, msa_str->sequence_names[msa_seq_idx]) == 0)
-				{
-					references_data_str.reference_sequence_msa_indexes[ref_idx] = msa_seq_idx;
-					break;
-				}
-			}
-		}
-
-		if (references_data_str.reference_sequence_msa_indexes[ref_idx] == -1)
-		{
-			fprintf(stderr, "Error: Reference '%s' not found in MSA.\n", references_data_str.reference_names[ref_idx]);
-			exit(1);
-		}
-
-		// read in reference sequence
-		gzFile non_imputed_positions_file;
-		if ((non_imputed_positions_file = gzopen(non_imputed_positions_filepath, "r")) == (gzFile)NULL)
-		{
-			fprintf(stderr, "Error! Cannot open non-imputed positions file.\n");
-			exit(1);
-		}
-
-		int found_strain = 0;
-		int processed_strain = 0;
-		while (gzgets(non_imputed_positions_file, buffer, FASTA_MAXLINE * 10) != NULL && !processed_strain)
-		{
-			buffer[strcspn(buffer, "\r\n")] = '\0';
-			if (buffer[0] == '>')
-			{
-				if (strcmp(buffer + 1, references_data_str.reference_names[ref_idx]) == 0)
-				{
-					found_strain = 1;
-				}
-			}
-			else
-			{
-				if (found_strain)
-				{
-					int num_positions = references_data_str.reference_sequence_lengths[ref_idx];
-					references_data_str.references_to_msa_positions[ref_idx] = (int *)malloc(num_positions * sizeof(int));
-					memset(references_data_str.references_to_msa_positions[ref_idx], -1, num_positions * sizeof(int));
-
-					char *delim = strtok(buffer, ",");
-					site_idx = 0;
-					while (delim != NULL)
-					{
-						references_data_str.references_to_msa_positions[ref_idx][site_idx] = atoi(delim);
-						delim = strtok(NULL, ",");
-						site_idx++;
-					}
-
-					if (site_idx != num_positions)
-					{
-						fprintf(stderr, "Error: Not enough positions in non-imputed positions file for reference '%s'.\n", references_data_str.reference_names[ref_idx]);
-						exit(1);
-					}
-					processed_strain = 1;
-				}
-			}
-		}
-		gzclose(non_imputed_positions_file);
-
-		if (!processed_strain)
+		if (references_data_str.references_to_msa_positions[ref_idx] == NULL)
 		{
 			fprintf(stderr, "Error: Could not find reference '%s' in non-imputed positions file '%s'.\n", references_data_str.reference_names[ref_idx], non_imputed_positions_filepath);
 			exit(1);
 		}
 	}
-	
+
+	hashmap_cleanup(&hashmap);
+	free(reference_indexes);
+
 	return references_data_str;
 }
